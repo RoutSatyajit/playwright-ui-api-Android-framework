@@ -1,0 +1,348 @@
+API AUTOMATION FLOW
+===================
+
+Purpose
+-------
+This API automation validates a two-step authentication flow:
+
+1. Generate an authorization code.
+2. Encrypt that authorization code and verify it to receive session tokens.
+
+The intended execution performs exactly two API calls:
+
+- One GENERATE request.
+- One VERIFY request.
+
+
+How to Run
+----------
+Use the project virtual environment:
+
+    .venv\Scripts\python.exe -m pytest -m api
+
+The API tests are selected using the `api` marker registered in pytest.ini.
+
+The test order is controlled with pytest-order:
+
+- tests/api/test_generate_auth_code.py       order 1
+- tests/api/test_authentication_flow.py      order 2
+
+The required dependency is declared in requirements.txt:
+
+    pytest-order==1.3.0
+
+
+Configuration Flow
+------------------
+Configuration is loaded by config/settings.py.
+
+The default environment is QA:
+
+    ENV=qa
+
+The loader reads:
+
+    config/qa.env
+
+Environment variables already present in the operating system take precedence
+because dotenv loading uses override=False.
+
+Required API settings include:
+
+    API_BASE_URL
+    API_CHANNEL_ID
+    API_CLIENT_ID
+    API_KEY
+    API_GENERATE_VALUE
+    API_GENERATE_ENCRYPTION_KEY
+    API_VERIFY_VALUE
+    API_VERIFY_ENCRYPTION_KEY
+    API_AES_SECURITY_KEY
+    API_REQUEST_TIMEOUT
+
+Optional setting:
+
+    API_COOKIE
+
+Example non-secret settings:
+
+    API_BASE_URL=https://sit.jiopayservices.com
+    API_CHANNEL_ID=8048
+    API_REQUEST_TIMEOUT=30
+
+API keys, cookies, encryption keys, and other sensitive values should be kept
+in a local ignored environment file or a CI/CD secret store. Do not commit
+real credentials to source control.
+
+
+Step 1: Generate Authorization Code
+-----------------------------------
+The session-scoped fixture `authorization_response` in
+fixtures/api_fixture.py performs the first API call.
+
+It creates the request using:
+
+    AuthCodeClient(api_session).generate_authorization_code(
+        generate_auth_payload()
+    )
+
+The request payload is created by api/payloads/auth_payload.py:
+
+    {
+        "application": {
+            "clientId": API_CLIENT_ID
+        },
+        "authenticateList": [
+            {
+                "mode": 24,
+                "action": "GENERATE",
+                "value": API_GENERATE_VALUE
+            }
+        ],
+        "purpose": 2,
+        "scope": "REQUEST",
+        "secure": {
+            "encryptionKey": API_GENERATE_ENCRYPTION_KEY,
+            "method": "SHA-256"
+        }
+    }
+
+The endpoint is defined in api/urls.py:
+
+    GENERATE_AUTH_CODE = /jfs/v1/app/authenticate
+
+The client sends the request through api/clients/auth_code_client.py.
+It uses:
+
+- API_BASE_URL from configuration.
+- json_headers() from api/headers.py.
+- API_REQUEST_TIMEOUT as the request timeout.
+- The shared requests.Session instance.
+
+The shared headers include:
+
+    x-channel-id
+    Content-Type: application/json
+    x-trace-id: a new UUID for each request
+    x-api-key, when configured
+    Cookie, when configured
+
+The response must have HTTP status 200 and is validated against
+api/schemas/auth_schema.py. The schema requires:
+
+    authorizationCode: string
+    status: string
+
+The fixture validates the response before returning it to the tests.
+
+The test tests/api/test_generate_auth_code.py then verifies:
+
+- HTTP status is 200.
+- status is SUCCESS.
+- authorizationCode is present.
+
+Important: The generate API call happens during fixture setup. The test body
+validates the response returned by the fixture.
+
+
+Shared Response Behavior
+------------------------
+The `authorization_response` fixture uses:
+
+    @pytest.fixture(scope="session")
+
+Therefore, it runs only once for the complete pytest session.
+
+Both API tests use the same generated response. This prevents the second test
+from generating another authorization code.
+
+Expected request count:
+
+    GENERATE API: 1 request
+    VERIFY API:   1 request
+    TOTAL:        2 requests
+
+The `api_session` fixture also has session scope. It creates one requests.Session
+for the API flow and closes it after the test session finishes.
+
+
+Step 2: Encrypt Authorization Code
+----------------------------------
+The second test is tests/api/test_authentication_flow.py.
+
+It reads the authorization code from the shared response:
+
+    authorization_code = auth_json["authorizationCode"]
+
+It then encrypts the value using:
+
+    EncryptionUtil.encrypt_aes(
+        API_AES_SECURITY_KEY,
+        authorization_code,
+    )
+
+The implementation is in utils/encryption.py and uses:
+
+- AES encryption.
+- ECB mode.
+- PKCS-style padding through Crypto.Util.Padding.pad.
+- Base64 encoding of the encrypted bytes.
+
+The resulting Base64 value is placed into the VERIFY request. The original
+plain authorization code is not sent in the VERIFY payload.
+
+The pycryptodome dependency is required and is declared in requirements.txt.
+
+
+Step 3: Verify Authorization Code
+---------------------------------
+The VERIFY payload is created by api/payloads/verify_auth_payload.py:
+
+    {
+        "application": {
+            "clientId": API_CLIENT_ID
+        },
+        "authenticateList": [
+            {
+                "mode": 24,
+                "action": "VERIFY",
+                "authorizationCode": encrypted_auth_code,
+                "value": API_VERIFY_VALUE
+            }
+        ],
+        "purpose": 2,
+        "scope": "SESSION",
+        "secure": {
+            "encryptionKey": API_VERIFY_ENCRYPTION_KEY
+        }
+    }
+
+The test creates the client with the same shared session:
+
+    TokenClient(api_session)
+
+The request is sent by api/clients/token_client.py to:
+
+    GENERATE_ACCESS_TOKEN = /jfs/v1/app/authenticate
+
+Although GENERATE_AUTH_CODE and GENERATE_ACCESS_TOKEN currently use the same
+URL, the operation is determined by the payload action:
+
+- action GENERATE creates the authorization code.
+- action VERIFY validates the encrypted authorization code and creates tokens.
+
+The VERIFY response must have HTTP status 200 and is validated against
+api/schemas/token_schema.py.
+
+The response must contain:
+
+    status
+    session
+    session.accessToken.tokenValue
+    session.refreshToken.tokenValue
+    session.appIdentifierToken
+
+The test then verifies that the response status is SUCCESS and that all three
+token values are present.
+
+
+File Responsibilities
+---------------------
+
+    config/settings.py
+        Loads environment-specific configuration.
+
+    config/qa.env
+        QA endpoint and environment-specific values.
+
+    api/urls.py
+        API endpoint paths.
+
+    api/headers.py
+        Shared request-header creation.
+
+    api/clients/auth_code_client.py
+        Sends the GENERATE request.
+
+    api/clients/token_client.py
+        Sends the VERIFY request.
+
+    api/payloads/auth_payload.py
+        Builds the GENERATE request body.
+
+    api/payloads/verify_auth_payload.py
+        Builds the VERIFY request body.
+
+    utils/encryption.py
+        Encrypts the authorization code.
+
+    fixtures/api_fixture.py
+        Creates the shared session and performs the single GENERATE request.
+
+    tests/api/test_generate_auth_code.py
+        Order 1 response validation.
+
+    tests/api/test_authentication_flow.py
+        Order 2 encryption, VERIFY request, and token validation.
+
+    api/schemas/auth_schema.py
+        GENERATE response schema.
+
+    api/schemas/token_schema.py
+        VERIFY response schema.
+
+
+Allure Reports
+--------------
+pytest writes Allure results using the addopts setting in pytest.ini:
+
+    --alluredir=reports/allure-results
+
+Open the generated report with:
+
+    allure open reports\allure-report
+
+
+Failure Points
+--------------
+
+1. Missing configuration
+
+   Payload builders raise a ValueError identifying the missing setting.
+
+2. Generate request failure
+
+   The fixture fails before the first test can validate the response.
+
+3. Generate schema failure
+
+   The response does not contain the required authorizationCode or status.
+
+4. Encryption configuration failure
+
+   The second test raises an error if API_AES_SECURITY_KEY is missing.
+
+5. Verify request failure
+
+   The VERIFY response does not have HTTP status 200.
+
+6. Verify schema failure
+
+   Required session or token fields are missing.
+
+
+Security Notes
+--------------
+Do not print or expose these values in CI logs:
+
+- Authorization codes.
+- Encrypted authorization codes.
+- Access tokens.
+- Refresh tokens.
+- API keys.
+- Cookies.
+- Encryption keys.
+
+The current tests print authorization codes and returned tokens for debugging.
+Those print statements should be removed or masked before using the framework
+in a shared CI/CD environment.
